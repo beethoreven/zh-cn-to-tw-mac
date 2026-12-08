@@ -12,7 +12,7 @@
 # 沒有這個保證，需要自己提供解除安裝流程。
 set -euo pipefail
 
-# 固定用 C locale，理由跟 build_app.sh/build_dmg.sh 一樣——見那兩支
+# 固定用 C locale，理由跟 build_app_11_plus.sh／build_dmg_11_plus.sh 一樣——見那兩支
 # 腳本的說明（macOS 系統 bash 3.2 + UTF-8 語系 + set -u 對「$VAR 後面
 # 緊接全形字元」有解析 bug）。
 export LC_ALL=C
@@ -60,9 +60,10 @@ if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
 fi
 
 # 先確認 App 沒在跑——Library 底下的資料庫檔案如果還被鎖著，刪了
-# 也可能刪不乾淨或留下鎖檔。用執行檔名稱比對（見 build_app.sh 的
+# 也可能刪不乾淨或留下鎖檔。用執行檔名稱比對（見 build_app_11_plus.sh、build_app_10_15.sh 的
 # EXECUTABLE_NAME 說明，不管 .app bundle 本身叫什麼名字，裡面的
-# 執行檔固定叫這個），不依賴 .app 資料夾的檔名。
+# 執行檔固定是 ZhCnToTw 或 ZhCnToTwLegacy，這個樣式兩包都比對得到），
+# 不依賴 .app 資料夾的檔名。
 pkill -f "Contents/MacOS/ZhCnToTw" 2>/dev/null || true
 
 for t in "${TARGETS[@]}"; do
