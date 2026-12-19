@@ -23,7 +23,7 @@ import AppKit
 /// stdout，沒有 port、沒有 token 交握、沒有常駐行程。
 ///
 /// 進度回報的欄位形狀（phase/currentPage/totalPages/logs/status/pages/
-/// error）刻意跟 zh-cn-to-tw-ocr-service 的 job 狀態對齊——前端
+/// layout/error）刻意跟 zh-cn-to-tw-ocr-service 的 job 狀態對齊——前端
 /// （zh-cn-to-tw-web 的 js/stages/ocr.js）用同一套 UI 邏輯顯示進度，只有
 /// 「資料從哪裡來」不同（HTTP 輪詢 vs. message channel 推播）。訊息通道
 /// 的名字 `visionOcr`、`__visionOcrProgress` 是 Vision 時代留下的名稱，
@@ -48,8 +48,8 @@ final class TesseractOCRManager {
     /// `phase`（"preparing"/"ocr"）、`currentPage`、`totalPages`、`logs`
     /// （目前累積的完整陣列，不是只有新增的那幾行——跟 Python 那邊
     /// `_update_job(job_id, logs=list(logs))` 的做法一致）、`status`
-    /// （"running"/"done"/"failed"）、`pages`（完成時才有）、`error`
-    /// （失敗時才有）。
+    /// （"running"/"done"/"failed"）、`pages` 與 `layout`（完成時才有）、
+    /// `error`（失敗時才有）。
     func startJob(
         pdfData: Data,
         dpi: Int,
@@ -146,11 +146,25 @@ final class TesseractOCRManager {
             defer { try? FileManager.default.removeItem(at: workDir) }
 
             var pages: [String] = []
+            // 每一頁的版面（每一行在頁面上的位置），後端 Stage 1 靠它用程式判斷
+            // 頁首頁碼、接行與分段（見 zh-cn-to-tw-backend 的
+            // pipeline/layout_join.py），跟 pages 一頁對一頁。欄位跟
+            // zh-cn-to-tw-ocr-service 的 job 回傳的 layout 一樣。
+            var layout: [[String: Any]] = []
             for (index, image) in ocrImages.enumerated() {
                 let started = Date()
                 do {
-                    let text = try engine.recognize(image, workDir: workDir)
-                    pages.append(text)
+                    let result = try engine.recognize(image, workDir: workDir)
+                    pages.append(result.text)
+                    // PDF 的頁碼：封面被拿掉時差一頁，切割左右頁時兩頁對應同一張
+                    // （跟 zh-cn-to-tw-ocr-service/app.py 的算法一致）
+                    let pdfPage = startIndex + 1 + (splitLeftRight ? index / 2 : index)
+                    var half: Any = NSNull()
+                    if splitLeftRight { half = index % 2 == 0 ? "left" : "right" }
+                    layout.append([
+                        "w": image.width, "h": image.height, "pdf_page": pdfPage, "half": half,
+                        "lines": result.lines,
+                    ])
                 } catch {
                     print("[tesseract-ocr] 第 \(index + 1) 頁失敗：\(error)")
                     onUpdate(["status": "failed", "error": "OCR 處理失敗（第 \(index + 1) 頁）：\(error)"])
@@ -174,7 +188,7 @@ final class TesseractOCRManager {
             }
             print("[tesseract-ocr] 完成：\(pages.count) 頁，中文 \(han.count) 字／全部 \(visible.count) 字")
 
-            onUpdate(["status": "done", "logs": logs, "pages": pages])
+            onUpdate(["status": "done", "logs": logs, "pages": pages, "layout": layout])
         }
     }
 
@@ -296,6 +310,7 @@ final class TesseractOCRManager {
         case engineMissing(String)
         case imageConversionFailed
         case processFailed(status: Int32, stderr: String)
+        case unexpectedOutput(String)
 
         var description: String {
             switch self {
@@ -305,6 +320,8 @@ final class TesseractOCRManager {
                 return "頁面圖片轉換失敗"
             case .processFailed(let status, let stderr):
                 return "Tesseract 結束代碼 \(status)：\(stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
+            case .unexpectedOutput(let detail):
+                return "Tesseract 的輸出格式不對（\(detail)）"
             }
         }
     }
@@ -341,12 +358,19 @@ final class TesseractOCRManager {
         }
 
         /// 辨識單一頁面：存成 PNM 灰階圖（Leptonica 不需要任何外部影像
-        /// 函式庫就能讀），跑一次 tesseract，讀 stdout。
+        /// 函式庫就能讀），跑一次 tesseract，讀 stdout 的 TSV（見 parseTSV）。
         ///
         /// `--psm 3`（全自動版面分析）：評估時跟 `--psm 6`（當成單一文字
         /// 區塊）品質差不多，但 3 對雙欄、標題置中這類版面比較穩。
-        /// Tesseract 自己決定閱讀順序，不用像 Vision 那樣自己依座標排序。
-        func recognize(_ image: CGImage, workDir: URL) throws -> String {
+        /// 行的順序照 Tesseract 給的；翻拍歪斜的頁面它會把一行切成兩段、右半段
+        /// 排在前面，後端接行前會照位置重排（zh-cn-to-tw-backend 的
+        /// pipeline/layout_join.py reading_order），這裡不另外排。
+        ///
+        /// TSV 用 `-c tessedit_create_tsv=1` 開，不能寫成命令列最後的 `tsv`：
+        /// 那是 tessdata/configs/ 裡的設定檔名，App 只帶了模型、沒帶
+        /// configs/，找不到時 tesseract 只印一行「Can't open tsv」、照樣
+        /// 結束代碼 0，改輸出純文字（在只放模型的 tessdata 上實測過）。
+        func recognize(_ image: CGImage, workDir: URL) throws -> PageResult {
             let input = workDir.appendingPathComponent("page.pnm")
             let stderrFile = workDir.appendingPathComponent("stderr.txt")
             try TesseractOCRManager.writeGrayPNM(image, to: input)
@@ -359,6 +383,7 @@ final class TesseractOCRManager {
                 "--tessdata-dir", tessdata.path,
                 "-l", "chi_sim",
                 "--psm", "3",
+                "-c", "tessedit_create_tsv=1",
             ]
             let stdout = Pipe()
             process.standardOutput = stdout
@@ -375,8 +400,81 @@ final class TesseractOCRManager {
                 let err = (try? String(contentsOf: stderrFile, encoding: .utf8)) ?? ""
                 throw OCRError.processFailed(status: process.terminationStatus, stderr: err)
             }
-            return TesseractOCRManager.cleanUp(String(decoding: data, as: UTF8.self))
+            return try TesseractOCRManager.parseTSV(String(decoding: data, as: UTF8.self))
         }
+    }
+
+    /// 一頁的辨識結果：頁面文字（一行一行，用換行接起來），以及每一行在頁面
+    /// 上的位置（text/left/right/y/height，單位是這張圖的像素；y 是行的
+    /// 垂直中心），兩者是同一份行、同樣的順序。
+    struct PageResult {
+        let text: String
+        let lines: [[String: Any]]
+    }
+
+    /// 讀 tesseract 的 TSV 輸出。第 4 層（level 4）是一行的框，第 5 層是這一行
+    /// 裡的字詞：一行的文字是把字詞用空格接起來、再用 cleanLine 整理，跟原本
+    /// 讀純文字輸出得到的一樣（純文字輸出也是字詞之間空一格、一行一行排，
+    /// 段落之間的空行跟空白的行本來就會被拿掉）。行的順序照 TSV 裡的順序
+    /// （tesseract 的閱讀順序），後端會再照位置重排。
+    ///
+    /// 表頭不對就丟錯，不要退回當純文字讀：那樣會得到一份沒有位置的結果，
+    /// 後端就判斷不了分段。
+    static func parseTSV(_ raw: String) throws -> PageResult {
+        let rows = raw.components(separatedBy: "\n").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\r")) }
+        guard let headerRow = rows.first else { throw OCRError.unexpectedOutput("沒有輸出") }
+        let header = headerRow.components(separatedBy: "\t")
+        let names = ["level", "block_num", "par_num", "line_num", "left", "top", "width", "height", "text"]
+        var column: [String: Int] = [:]
+        for name in names {
+            guard let index = header.firstIndex(of: name) else {
+                throw OCRError.unexpectedOutput("表頭缺 \(name)：\(headerRow.prefix(80))")
+            }
+            column[name] = index
+        }
+
+        struct Box { let left: Int; let top: Int; let width: Int; let height: Int }
+        var order: [String] = []
+        var boxes: [String: Box] = [:]
+        var words: [String: [String]] = [:]
+        for row in rows.dropFirst() where !row.isEmpty {
+            let fields = row.components(separatedBy: "\t")
+            func field(_ name: String) -> String {
+                let index = column[name]!
+                return index < fields.count ? fields[index] : ""
+            }
+            let key = "\(field("block_num"))-\(field("par_num"))-\(field("line_num"))"
+            switch field("level") {
+            case "4":
+                guard let left = Int(field("left")), let top = Int(field("top")),
+                      let width = Int(field("width")), let height = Int(field("height"))
+                else { throw OCRError.unexpectedOutput("行的位置不是整數：\(row.prefix(80))") }
+                if boxes[key] == nil { order.append(key) }
+                boxes[key] = Box(left: left, top: top, width: width, height: height)
+            case "5":
+                let word = field("text").trimmingCharacters(in: .whitespaces)
+                if !word.isEmpty { words[key, default: []].append(word) }
+            default:
+                break
+            }
+        }
+
+        var texts: [String] = []
+        var lines: [[String: Any]] = []
+        for key in order {
+            guard let box = boxes[key] else { continue }
+            let text = cleanLine((words[key] ?? []).joined(separator: " "))
+            if text.isEmpty { continue }
+            texts.append(text)
+            lines.append([
+                "text": text,
+                "left": Double(box.left),
+                "right": Double(box.left + box.width),
+                "y": Double(box.top) + Double(box.height) / 2,
+                "height": Double(box.height),
+            ])
+        }
+        return PageResult(text: texts.joined(separator: "\n"), lines: lines)
     }
 
     /// CGImage 轉 8-bit 灰階、寫成二進位 PNM（P5）。先鋪白底：PDF 頁面
@@ -414,24 +512,17 @@ final class TesseractOCRManager {
         pattern: "(?<=\\p{Han}[,.:;!?])[ \\t]+(?=\\p{Han})|(?<=\\p{Han})[ \\t]+(?=[,.:;!?])"
     )
 
-    /// 整理 Tesseract 的輸出，讓格式接近 ocr-service（RapidOCR）的結果：
-    /// - 拿掉結尾的換頁字元（\f）與段落之間的空行
-    /// - 拿掉中文字之間多出來的空格：chi_sim 模型常在字與字、字與標點
-    ///   之間插入空格（例如「上可爱且 温柔」「室息, 那一刻」）。英文單字
-    ///   之間的空格不動，劇本裡常有英文。
-    /// 半形標點不在這裡轉全形，Stage 2 本來就會做。
-    static func cleanUp(_ raw: String) -> String {
-        raw.replacingOccurrences(of: "\u{0C}", with: "")
-            .components(separatedBy: .newlines)
-            .map { line -> String in
-                var text = line.trimmingCharacters(in: .whitespaces)
-                for regex in [cjkGap, gapAroundHalfWidthPunct] {
-                    let range = NSRange(text.startIndex..., in: text)
-                    text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
-                }
-                return text
-            }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
+    /// 整理 Tesseract 辨識出來的一行，讓格式接近 ocr-service（RapidOCR）的
+    /// 結果：拿掉中文字之間多出來的空格——chi_sim 模型常在字與字、字與標點
+    /// 之間插入空格（例如「上可爱且 温柔」「室息, 那一刻」）。英文單字
+    /// 之間的空格不動，劇本裡常有英文。
+    /// 半形標點不在這裡轉全形，後端 Stage 1 整理標點時會做。
+    static func cleanLine(_ line: String) -> String {
+        var text = line.trimmingCharacters(in: .whitespaces)
+        for regex in [cjkGap, gapAroundHalfWidthPunct] {
+            let range = NSRange(text.startIndex..., in: text)
+            text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        }
+        return text
     }
 }
