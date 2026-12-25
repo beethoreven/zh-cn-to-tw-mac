@@ -37,6 +37,20 @@ final class TesseractOCRManager {
     private static let coverSaturationThreshold = 20.0
     private static let coverRelativeMargin = 1.5
 
+    /// 一頁最多畫成幾個像素，超過就降低那一頁的解析度。只限制 dpi 不夠：頁面的
+    /// 尺寸是 PDF 自己寫的，幾百 bytes 的檔案就能宣告一頁好幾公尺見方，用 200 dpi
+    /// 畫要十幾 GB 記憶體。4,000 萬像素大於 A3 用 400 dpi（約 3,100 萬），正常的
+    /// 頁面不受影響。跟 zh-cn-to-tw-ocr-service 的 PDF_RENDER_MAX_PAGE_PIXELS 一致。
+    static let maxPagePixels: CGFloat = 40_000_000
+
+    /// 這一頁實際要用的解析度，見 maxPagePixels。pageSize 的單位是 1/72 英寸。
+    static func pageDPI(_ pageSize: CGSize, wanted: Int) -> Int {
+        let scale = CGFloat(wanted) / 72
+        let pixels = pageSize.width * pageSize.height * scale * scale
+        guard pixels > maxPagePixels else { return wanted }
+        return max(1, Int((CGFloat(wanted) * (maxPagePixels / pixels).squareRoot()).rounded(.down)))
+    }
+
     private let workQueue = DispatchQueue(label: "com.beethoreven.zh-cn-to-tw.tesseract-ocr", qos: .userInitiated)
 
     /// 開始一份 OCR 工作。整段跑在背景 queue，`onUpdate` 每個階段/每頁
@@ -82,31 +96,40 @@ final class TesseractOCRManager {
                 return
             }
 
-            var pageImages: [CGImage] = []
-            let scale = CGFloat(dpi) / 72.0 // PDF 預設 72 DPI，換算縮放倍率，跟
-            // zh-cn-to-tw-ocr-service/ocr_utils/pdf_to_images.py 的 zoom
-            // 邏輯一致。
-            for pageIndex in 0..<document.pageCount {
-                guard let page = document.page(at: pageIndex) else { continue }
-                let bounds = page.bounds(for: .mediaBox)
-                let targetSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
-                guard targetSize.width > 0, targetSize.height > 0 else { continue }
-                let thumbnail = page.thumbnail(of: targetSize, for: .mediaBox)
-                guard let cgImage = thumbnail.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-                    continue
+            // 只先記下有哪些頁，要辨識到哪一頁才畫哪一頁：一頁 A4 用 200 dpi 就要
+            // 十幾 MB，整本書幾百頁同時留在記憶體裡，舊機器撐不住。
+            let pageIndexes = (0..<document.pageCount).filter { index in
+                guard let size = document.page(at: index)?.bounds(for: .mediaBox).size else { return false }
+                return size.width > 0 && size.height > 0
+            }
+            func render(_ position: Int) -> CGImage? {
+                guard let page = document.page(at: pageIndexes[position]) else { return nil }
+                let size = page.bounds(for: .mediaBox).size
+                let actual = Self.pageDPI(size, wanted: dpi)
+                if actual != dpi {
+                    let note = "PDF 第 \(pageIndexes[position] + 1) 頁的尺寸太大，解析度從 \(dpi) 降到 \(actual)，這一頁請對照原檔確認"
+                    // 封面偵測與辨識各畫一次，同一句只記一次
+                    if !logs.contains(note) { logs.append(note) }
                 }
-                pageImages.append(cgImage)
+                // PDF 預設 72 DPI，換算縮放倍率，跟
+                // zh-cn-to-tw-ocr-service/ocr_utils/pdf_to_images.py 的 zoom 邏輯一致。
+                let scale = CGFloat(actual) / 72
+                let target = CGSize(width: size.width * scale, height: size.height * scale)
+                return page.thumbnail(of: target, for: .mediaBox)
+                    .cgImage(forProposedRect: nil, context: nil, hints: nil)
             }
 
-            var totalPages = pageImages.count
+            var totalPages = pageIndexes.count
             var startIndex = 0
 
             if !detectCover {
                 log("「偵測首頁是否為封面」已關閉，略過封面偵測")
             } else if totalPages < 2 {
                 log("PDF 只有 \(totalPages) 頁，略過封面偵測")
-            } else {
-                let result = Self.evaluateCoverPage(first: pageImages[0], reference: pageImages[1])
+            } else if let result = autoreleasepool(invoking: { () -> CoverResult? in
+                guard let first = render(0), let reference = render(1) else { return nil }
+                return Self.evaluateCoverPage(first: first, reference: reference)
+            }) {
                 log(
                     "封面偵測：首頁墨水覆蓋率=\(String(format: "%.2f", result.darkRatio))、"
                         + "飽和度=\(String(format: "%.1f", result.saturation))"
@@ -126,11 +149,10 @@ final class TesseractOCRManager {
             // 刻意排在封面偵測之後：封面偵測比對的是原始的第 1、2 張，要先決定
             // 整張封面拿不拿掉，剩下的才切成左右兩頁。跟
             // zh-cn-to-tw-ocr-service/app.py 的 _run_local_ocr_job 順序一致。
-            var ocrImages = Array(pageImages[startIndex...])
+            let sheetCount = totalPages
             if splitLeftRight {
                 log("「切割左右頁格式」已開啟，\(totalPages) 張將切割成 \(totalPages * 2) 頁")
-                ocrImages = ocrImages.flatMap { Self.splitLeftRight($0) }
-                totalPages = ocrImages.count
+                totalPages *= 2
             }
 
             onUpdate(["phase": "ocr", "status": "running", "logs": logs, "totalPages": totalPages, "currentPage": 0])
@@ -151,30 +173,52 @@ final class TesseractOCRManager {
             // pipeline/layout_join.py），跟 pages 一頁對一頁。欄位跟
             // zh-cn-to-tw-ocr-service 的 job 回傳的 layout 一樣。
             var layout: [[String: Any]] = []
-            for (index, image) in ocrImages.enumerated() {
-                let started = Date()
-                do {
-                    let result = try engine.recognize(image, workDir: workDir)
-                    pages.append(result.text)
-                    // PDF 的頁碼：封面被拿掉時差一頁，切割左右頁時兩頁對應同一張
-                    // （跟 zh-cn-to-tw-ocr-service/app.py 的算法一致）
-                    let pdfPage = startIndex + 1 + (splitLeftRight ? index / 2 : index)
-                    var half: Any = NSNull()
-                    if splitLeftRight { half = index % 2 == 0 ? "left" : "right" }
-                    layout.append([
-                        "w": image.width, "h": image.height, "pdf_page": pdfPage, "half": half,
-                        "lines": result.lines,
-                    ])
-                } catch {
-                    print("[tesseract-ocr] 第 \(index + 1) 頁失敗：\(error)")
-                    onUpdate(["status": "failed", "error": "OCR 處理失敗（第 \(index + 1) 頁）：\(error)"])
+            for sheet in 0..<sheetCount {
+                // 這個 queue 上沒有人會清 autorelease 的物件，不自己包一層的話，每一頁的
+                // 圖都要等整份做完才釋放。
+                let failure: Error? = autoreleasepool {
+                    do {
+                        guard let image = render(startIndex + sheet) else {
+                            // 少一頁不該讓整本書都沒有結果，但也不能默默跳過：留一頁空白，
+                            // 並告訴使用者是哪一頁
+                            logs.append("PDF 第 \(pageIndexes[startIndex + sheet] + 1) 頁畫不出來，這一頁沒有內容，請對照原檔確認")
+                            for side in 0..<(splitLeftRight ? 2 : 1) {
+                                pages.append("")
+                                layout.append([
+                                    "w": 1, "h": 1, "pdf_page": pageIndexes[startIndex + sheet] + 1,
+                                    "half": splitLeftRight ? (side == 0 ? "left" : "right") : NSNull(), "lines": [],
+                                ] as [String: Any])
+                            }
+                            return nil
+                        }
+                        for (side, part) in (splitLeftRight ? Self.splitLeftRight(image) : [image]).enumerated() {
+                            let started = Date()
+                            let result = try engine.recognize(part, workDir: workDir)
+                            pages.append(result.text)
+                            // PDF 的頁碼：封面被拿掉時差一頁，切割左右頁時兩頁對應同一張
+                            // （跟 zh-cn-to-tw-ocr-service/app.py 的算法一致）
+                            var half: Any = NSNull()
+                            if splitLeftRight { half = side == 0 ? "left" : "right" }
+                            layout.append([
+                                "w": part.width, "h": part.height, "pdf_page": pageIndexes[startIndex + sheet] + 1,
+                                "half": half, "lines": result.lines,
+                            ])
+                            print("[tesseract-ocr] 第 \(pages.count)/\(totalPages) 頁完成，\(String(format: "%.1f", Date().timeIntervalSince(started))) 秒，\(result.text.count) 字")
+                            onUpdate([
+                                "phase": "ocr", "status": "running", "logs": logs,
+                                "totalPages": totalPages, "currentPage": pages.count,
+                            ])
+                        }
+                        return nil
+                    } catch {
+                        return error
+                    }
+                }
+                if let failure {
+                    print("[tesseract-ocr] 第 \(pages.count + 1) 頁失敗：\(failure)")
+                    onUpdate(["status": "failed", "error": "OCR 處理失敗（第 \(pages.count + 1) 頁）：\(failure)"])
                     return
                 }
-                print("[tesseract-ocr] 第 \(index + 1)/\(totalPages) 頁完成，\(String(format: "%.1f", Date().timeIntervalSince(started))) 秒，\(pages.last?.count ?? 0) 字")
-                onUpdate([
-                    "phase": "ocr", "status": "running", "logs": logs,
-                    "totalPages": totalPages, "currentPage": pages.count,
-                ])
             }
 
             // 結果幾乎沒有中文字，多半是引擎或模型出了問題（或 PDF 本身就不是

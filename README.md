@@ -24,7 +24,7 @@ zh-cn-to-tw/                     ← meta-repo，本機開發統一入口，本�
 ├── zh-cn-to-tw-backend/         ← 後端 API，部署到 Render（Flask）
 ├── zh-cn-to-tw-web/             ← 前端，打包時複製進 App
 ├── zh-cn-to-tw-mac/             ← 本 repo：macOS 桌面殼
-├── zh-cn-to-tw-windows/         ← Windows 桌面殼（.NET 8 WPF + WebView2）
+├── zh-cn-to-tw-windows/         ← Windows 桌面殼（WPF + WebView2）
 └── zh-cn-to-tw-ocr-service/     ← 本機 OCR 服務，打包時複製進 11+ 那包
 ```
 
@@ -118,6 +118,7 @@ OCR 服務載入模型後常駐要約 400 MB 記憶體，卻只有 Stage 1 的 O
 - 模型用 `tessdata_fast` 的 `chi_sim`。`tessdata_best` 品質幾乎一樣但慢兩三倍。辨識品質比 11+ 的 RapidOCR 差，乾淨的掃描接近，手機拍的歪斜頁面差比較多。
 - Tesseract 會在中文字之間插入空格，`TesseractOCRManager.cleanUp` 會拿掉中文字之間的空格，英文單字之間的不動。辨識結果中文少於兩成時，在進度紀錄裡顯示警告。
 - 網頁送來的 dpi 先夾在 100–400 之間再交給 PDFKit 畫圖：值是網頁給的，太大會畫出一張巨大的點陣圖、吃掉好幾 GB 記憶體。
+- 10.15 那包自己畫 PDF（`TesseractOCRManager.swift`），一頁最多 4,000 萬像素，超過就降低那一頁的解析度並寫進紀錄；而且辨識到哪一頁才畫哪一頁，整本書的圖不會同時留在記憶體裡。
 
 #### 10.15 那包的日誌檔
 
@@ -249,7 +250,7 @@ zh-cn-to-tw/                     ← meta-repo, local development entry point, n
 ├── zh-cn-to-tw-backend/         ← backend API, deployed to Render (Flask)
 ├── zh-cn-to-tw-web/             ← frontend, copied into the app when packaging
 ├── zh-cn-to-tw-mac/             ← this repo: macOS shell
-├── zh-cn-to-tw-windows/         ← Windows shell (.NET 8 WPF + WebView2)
+├── zh-cn-to-tw-windows/         ← Windows shell (WPF + WebView2)
 └── zh-cn-to-tw-ocr-service/     ← local OCR service, copied into the 11+ build when packaging
 ```
 
@@ -343,6 +344,7 @@ On 10.15, Apple's Vision framework has only its first recognition model, which r
 - The model is `chi_sim` from `tessdata_fast`; `tessdata_best` is almost the same quality but two to three times slower. Recognition is worse than RapidOCR on 11+: close on clean scans, noticeably worse on skewed phone photos.
 - Tesseract inserts spaces between Chinese characters; `TesseractOCRManager.cleanUp` removes spaces between Chinese characters and leaves spaces between English words. If less than 20% of the result is Chinese, a warning appears in the progress log.
 - The dpi the page sends is clamped to 100–400 before PDFKit renders: the value comes from the page, and a huge one would render a giant bitmap eating several GB of memory.
+- The 10.15 build renders PDFs itself (`TesseractOCRManager.swift`): at most 40 million pixels per page, lowering that page's resolution beyond it and noting it in the log. Pages are rendered one at a time, so a whole book is never held in memory at once.
 
 #### The 10.15 Build's Log File
 
